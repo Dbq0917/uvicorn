@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import io
 import sys
-from collections.abc import AsyncGenerator, Callable
+import threading
+from collections.abc import AsyncGenerator, Callable, Iterator
 
 import a2wsgi
 import httpx2
 import pytest
 
-from uvicorn._types import Environ, HTTPRequestEvent, HTTPScope, StartResponse
+from uvicorn._types import (
+    ASGIReceiveEvent,
+    ASGISendEvent,
+    Environ,
+    HTTPRequestEvent,
+    HTTPScope,
+    StartResponse,
+)
 from uvicorn.middleware import wsgi
 
 
@@ -50,6 +60,24 @@ def return_exc_info(environ: Environ, start_response: StartResponse) -> list[byt
         ]
         start_response(status, headers, sys.exc_info())  # type: ignore[arg-type]
         return [output]
+
+
+def make_scope() -> HTTPScope:
+    return {
+        "asgi": {"version": "3.0", "spec_version": "2.0"},
+        "scheme": "http",
+        "raw_path": b"/",
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "path": "/",
+        "root_path": "",
+        "client": None,
+        "server": None,
+        "query_string": b"",
+        "headers": [],
+        "extensions": {},
+    }
 
 
 @pytest.fixture(params=[wsgi._WSGIMiddleware, a2wsgi.WSGIMiddleware])
@@ -109,6 +137,100 @@ async def test_wsgi_exc_info(wsgi_middleware: Callable) -> None:
         response = await client.get("/")
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
+
+
+@pytest.mark.anyio
+async def test_wsgi_slow_consumer_applies_backpressure_without_truncating() -> None:
+    chunks = [b"x" * 1024 for _ in range(64)]
+    sent: list[ASGISendEvent] = []
+    first_body_sent = asyncio.Event()
+    release_sender = asyncio.Event()
+    produced = 0
+
+    def slow_app(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
+        nonlocal produced
+        start_response("200 OK", [("Content-Length", str(sum(map(len, chunks))))], None)
+        for chunk in chunks:
+            produced += 1
+            yield chunk
+
+    async def send(message: ASGISendEvent) -> None:
+        sent.append(message)
+        if message["type"] == "http.response.body" and not first_body_sent.is_set():
+            first_body_sent.set()
+            await release_sender.wait()
+
+    message: HTTPRequestEvent = {"type": "http.request", "body": b"", "more_body": False}
+    request_received = False
+
+    async def receive() -> ASGIReceiveEvent:
+        nonlocal request_received
+        if not request_received:
+            request_received = True
+            return message
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        responder = wsgi.WSGIResponder(slow_app, executor, make_scope(), send_queue_size=2)
+        task = asyncio.create_task(responder(receive, send))
+        await asyncio.wait_for(first_body_sent.wait(), timeout=1)
+        await asyncio.sleep(0.05)
+        assert produced < len(chunks)
+        assert len(responder.send_queue) <= responder.send_queue_size
+
+        release_sender.set()
+        await asyncio.wait_for(task, timeout=1)
+
+    body_messages = [message for message in sent if message["type"] == "http.response.body"]
+    assert [message["body"] for message in body_messages[:-1]] == chunks
+    assert all(message["more_body"] is True for message in body_messages[:-1])
+    assert body_messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+@pytest.mark.anyio
+async def test_wsgi_disconnect_closes_iterator_and_drops_queued_chunks() -> None:
+    disconnect = asyncio.Event()
+    closed = threading.Event()
+    produced = 0
+
+    def infinite_app(environ: Environ, start_response: StartResponse) -> Iterator[bytes]:
+        nonlocal produced
+        try:
+            start_response("200 OK", [], None)
+            while True:
+                produced += 1
+                yield b"x" * 1024
+        finally:
+            closed.set()
+
+    sent: list[ASGISendEvent] = []
+
+    async def send(message: ASGISendEvent) -> None:
+        sent.append(message)
+        if message["type"] == "http.response.body":
+            disconnect.set()
+            await asyncio.Event().wait()
+
+    message: HTTPRequestEvent = {"type": "http.request", "body": b"", "more_body": False}
+    request_received = False
+
+    async def receive() -> ASGIReceiveEvent:
+        nonlocal request_received
+        if not request_received:
+            request_received = True
+            return message
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        responder = wsgi.WSGIResponder(infinite_app, executor, make_scope(), send_queue_size=2)
+        await asyncio.wait_for(responder(receive, send), timeout=1)
+
+    assert closed.is_set()
+    assert produced > 1
+    bodies_sent = sum(message["type"] == "http.response.body" for message in sent)
+    assert bodies_sent < produced
 
 
 def test_build_environ_encoding() -> None:

@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import io
 import sys
+import threading
 import warnings
 from collections import deque
 from collections.abc import Iterable
@@ -80,13 +81,14 @@ def build_environ(scope: HTTPScope, message: ASGIReceiveEvent, body: io.BytesIO)
 
 
 class _WSGIMiddleware:
-    def __init__(self, app: WSGIApp, workers: int = 10):
+    def __init__(self, app: WSGIApp, workers: int = 10, send_queue_size: int = 10):
         warnings.warn(
             "Uvicorn's native WSGI implementation is deprecated, you should switch to a2wsgi (`pip install a2wsgi`).",
             DeprecationWarning,
         )
         self.app = app
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        self.send_queue_size = send_queue_size
 
     async def __call__(
         self,
@@ -95,7 +97,7 @@ class _WSGIMiddleware:
         send: ASGISendCallable,
     ) -> None:
         assert scope["type"] == "http"
-        instance = WSGIResponder(self.app, self.executor, scope)
+        instance = WSGIResponder(self.app, self.executor, scope, self.send_queue_size)
         await instance(receive, send)
 
 
@@ -105,6 +107,7 @@ class WSGIResponder:
         app: WSGIApp,
         executor: concurrent.futures.ThreadPoolExecutor,
         scope: HTTPScope,
+        send_queue_size: int = 10,
     ):
         self.app = app
         self.executor = executor
@@ -113,6 +116,9 @@ class WSGIResponder:
         self.response_headers = None
         self.send_event = asyncio.Event()
         self.send_queue: deque[ASGISendEvent | None] = deque()
+        self.send_queue_size = send_queue_size
+        self.send_condition = threading.Condition()
+        self.aborted = threading.Event()
         self.loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
         self.response_started = False
         self.exc_info: ExcInfo | None = None
@@ -134,25 +140,92 @@ class WSGIResponder:
         self.loop = asyncio.get_event_loop()
         wsgi = self.loop.run_in_executor(self.executor, self.wsgi, environ, self.start_response)
         sender = self.loop.create_task(self.sender(send))
+        disconnect = self.loop.create_task(self.watch_disconnect(receive, sender))
+        wsgi_exc: BaseException | None = None
         try:
-            await asyncio.wait_for(wsgi, None)
+            try:
+                await wsgi
+            except BaseException as exc:
+                wsgi_exc = exc
+                if isinstance(exc, asyncio.CancelledError):
+                    self.abort()
+                    sender.cancel()
+            try:
+                await sender
+            except asyncio.CancelledError:
+                if not self.aborted.is_set():
+                    raise
         finally:
-            self.send_queue.append(None)
-            self.send_event.set()
-            await asyncio.wait_for(sender, None)
+            self.abort()
+            if not sender.done():
+                sender.cancel()
+                try:
+                    await sender
+                except asyncio.CancelledError:
+                    pass
+            disconnect.cancel()
+            try:
+                await disconnect
+            except asyncio.CancelledError:
+                pass
+        if wsgi_exc is not None:
+            raise wsgi_exc
         if self.exc_info is not None:
             raise self.exc_info[0].with_traceback(self.exc_info[1], self.exc_info[2])
 
     async def sender(self, send: ASGISendCallable) -> None:
-        while True:
-            if self.send_queue:
-                message = self.send_queue.popleft()
-                if message is None:
+        try:
+            while True:
+                with self.send_condition:
+                    if self.aborted.is_set():
+                        return
+                    if self.send_queue:
+                        message = self.send_queue.popleft()
+                        has_message = True
+                        self.send_condition.notify()
+                    else:
+                        message = None
+                        has_message = False
+                if not has_message:  # pragma: no cover
+                    await self.send_event.wait()
+                    self.send_event.clear()
+                elif message is None:
                     return
-                await send(message)
-            else:  # pragma: no cover
-                await self.send_event.wait()
-                self.send_event.clear()
+                else:
+                    await send(message)
+        finally:
+            self.abort()
+
+    async def watch_disconnect(self, receive: ASGIReceiveCallable, sender: asyncio.Task) -> None:
+        try:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    self.abort()
+                    sender.cancel()
+                    return
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pragma: no cover
+            return
+
+    def abort(self) -> None:
+        self.aborted.set()
+        with self.send_condition:
+            self.send_queue.clear()
+            self.send_condition.notify_all()
+        self.loop.call_soon_threadsafe(self.send_event.set)
+
+    def put(self, message: ASGISendEvent | None) -> bool:
+        with self.send_condition:
+            while len(self.send_queue) >= self.send_queue_size and not self.aborted.is_set():
+                self.send_condition.wait()
+            if self.aborted.is_set():
+                return False
+            self.send_queue.append(message)
+        self.loop.call_soon_threadsafe(self.send_event.set)
+        return True
 
     def start_response(
         self,
@@ -171,26 +244,35 @@ class WSGIResponder:
                 "status": status_code,
                 "headers": headers,
             }
-            self.send_queue.append(http_response_start_event)
-            self.loop.call_soon_threadsafe(self.send_event.set)
+            self.put(http_response_start_event)
 
     def wsgi(self, environ: Environ, start_response: StartResponse) -> None:
-        for chunk in self.app(environ, start_response):  # type: ignore
-            response_body: HTTPResponseBodyEvent = {
-                "type": "http.response.body",
-                "body": chunk,
-                "more_body": True,
-            }
-            self.send_queue.append(response_body)
-            self.loop.call_soon_threadsafe(self.send_event.set)
+        iterable = None
+        try:
+            iterable = self.app(environ, start_response)
+            for chunk in iterable:  # type: ignore
+                response_body: HTTPResponseBodyEvent = {
+                    "type": "http.response.body",
+                    "body": chunk,
+                    "more_body": True,
+                }
+                if not self.put(response_body):
+                    return
 
-        empty_body: HTTPResponseBodyEvent = {
-            "type": "http.response.body",
-            "body": b"",
-            "more_body": False,
-        }
-        self.send_queue.append(empty_body)
-        self.loop.call_soon_threadsafe(self.send_event.set)
+            empty_body: HTTPResponseBodyEvent = {
+                "type": "http.response.body",
+                "body": b"",
+                "more_body": False,
+            }
+            if not self.put(empty_body):
+                return
+        finally:
+            try:
+                close = getattr(iterable, "close", None) if iterable is not None else None
+                if close is not None:
+                    close()
+            finally:
+                self.put(None)
 
 
 try:
