@@ -122,6 +122,23 @@ async def test_shutdown_on_early_exit_during_startup(unused_tcp_port: int):
     assert shutdown_complete, "lifespan.shutdown was not called despite startup completing"
 
 
+async def test_server_loop_started_callback(unused_tcp_port: int) -> None:
+    callback_calls: list[asyncio.AbstractEventLoop] = []
+    config = Config(app=dummy_app, port=unused_tcp_port)
+    server = Server(config=config, loop_started_callback=lambda: callback_calls.append(asyncio.get_running_loop()))
+
+    async def stop_server() -> None:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        server.should_exit = True
+
+    asyncio.create_task(stop_server())
+    await server.serve()
+
+    assert callback_calls == [asyncio.get_running_loop()]
+    assert server.loop is asyncio.get_running_loop()
+
+
 def test_run_exits_with_startup_failure_on_unloadable_app() -> None:
     """A server exits with the dedicated startup-failure code when the app can't load.
 

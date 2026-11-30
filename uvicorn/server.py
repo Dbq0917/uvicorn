@@ -12,7 +12,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from email.utils import formatdate
 from types import FrameType
 from typing import TYPE_CHECKING, TypeAlias
@@ -65,9 +65,15 @@ class ServerState:
 
 
 class Server:
-    def __init__(self, config: Config) -> None:
+    def __init__(
+        self,
+        config: Config,
+        loop_started_callback: Callable[[], None] | None = None,
+    ) -> None:
         self.config = config
         self.server_state = ServerState()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.loop_started_callback = loop_started_callback
 
         self.started = False
         self.should_exit = False
@@ -93,8 +99,11 @@ class Server:
         process_id = os.getpid()
 
         config = self.config
+        self.loop = asyncio.get_running_loop()
         if not config.loaded:
             config.load()
+        if self.loop_started_callback is not None:
+            self.loop_started_callback()
 
         self.lifespan = config.lifespan_class(config)
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
 import signal
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,6 +42,58 @@ async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable
     pass  # pragma: no cover
 
 
+async def blockable_lifespan_app(
+    scope: Scope,
+    receive: ASGIReceiveCallable,
+    send: ASGISendCallable,
+) -> None:
+    if scope["type"] != "lifespan":
+        return
+
+    message = await receive()
+    assert message["type"] == "lifespan.startup"
+
+    async def block_when_requested() -> None:
+        control_file = Path(os.environ["UVICORN_TEST_BLOCK_FILE"])
+        while True:
+            if str(os.getpid()).encode() in control_file.read_bytes():
+                time.sleep(10)
+            await asyncio.sleep(0.05)
+
+    blocker = asyncio.create_task(block_when_requested())
+    await send({"type": "lifespan.startup.complete"})
+    message = await receive()
+    assert message["type"] == "lifespan.shutdown"
+    blocker.cancel()
+    await send({"type": "lifespan.shutdown.complete"})
+
+
+def start_event_loop(process: Process) -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    loop = asyncio.new_event_loop()
+    loop_ready = threading.Event()
+
+    def run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        process.server.loop = loop
+        loop_ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(timeout=1)
+    return loop, thread
+
+
+def stop_event_loop(process: Process, loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=1)
+    loop.run_until_complete(loop.shutdown_default_executor())
+    loop.close()
+    process.parent_conn.close()
+    process.child_conn.close()
+    process.process.close()
+
+
 def test_process_ping_pong() -> None:
     process = Process(Config(app=app), sockets=[])
     threading.Thread(target=process.always_pong, daemon=True).start()
@@ -49,6 +103,29 @@ def test_process_ping_pong() -> None:
 def test_process_ping_pong_timeout() -> None:
     process = Process(Config(app=app), sockets=[])
     assert not process.ping(0.1)
+
+
+def test_process_pong_accepts_legacy_ping() -> None:
+    process = Process(Config(app=app), sockets=[])
+    try:
+        process.parent_conn.send(b"ping")
+        process.pong()
+        assert process.parent_conn.recv() is False
+    finally:
+        process.parent_conn.close()
+        process.child_conn.close()
+        process.process.close()
+
+
+def test_process_healthcheck_accepts_legacy_pong() -> None:
+    process = Process(Config(app=app), sockets=[])
+    try:
+        process.child_conn.send(False)
+        assert process._healthcheck(0.1) is False
+    finally:
+        process.parent_conn.close()
+        process.child_conn.close()
+        process.process.close()
 
 
 def test_process_ping_broken_pipe() -> None:
@@ -68,6 +145,84 @@ def test_process_ready() -> None:
 
     process.server.started = True
     assert process.is_ready()
+
+
+def test_process_healthcheck_runs_on_event_loop() -> None:
+    process = Process(Config(app=app), sockets=[])
+    process._loop_gated = True
+    loop, loop_thread = start_event_loop(process)
+    threading.Thread(target=process.always_pong, daemon=True).start()
+    try:
+        assert process.ping(0.5)
+
+        blocking = threading.Event()
+
+        def block_loop() -> None:
+            blocking.set()
+            time.sleep(0.5)
+
+        loop.call_soon_threadsafe(block_loop)
+        assert blocking.wait(timeout=1)
+        assert not process.ping(0.1)
+
+        assert process.ping(0.5)
+    finally:
+        stop_event_loop(process, loop, loop_thread)
+
+
+def test_process_healthcheck_does_not_wait_for_threadpool() -> None:
+    process = Process(Config(app=app), sockets=[])
+    process._loop_gated = True
+    loop, loop_thread = start_event_loop(process)
+    threading.Thread(target=process.always_pong, daemon=True).start()
+    try:
+        loop.run_in_executor(None, time.sleep, 1)
+        assert process.ping(0.5)
+    finally:
+        stop_event_loop(process, loop, loop_thread)
+
+
+def test_process_healthcheck_drops_ping_before_event_loop_starts() -> None:
+    process = Process(Config(app=app), sockets=[])
+    process._loop_gated = True
+    try:
+        process.parent_conn.send(1)
+        process.pong()
+        assert not process.parent_conn.poll(0.1)
+    finally:
+        process.parent_conn.close()
+        process.child_conn.close()
+        process.process.close()
+
+
+def test_process_notifies_parent_when_loop_starts() -> None:
+    process = Process(Config(app=app), sockets=[])
+    try:
+        process._notify_loop_started()
+        assert process.parent_conn.recv() == b"loop-started"
+    finally:
+        process.parent_conn.close()
+        process.child_conn.close()
+        process.process.close()
+
+
+def test_process_is_alive_retries_after_loop_starts_during_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = Process(Config(app=app), sockets=[])
+    monkeypatch.setattr(process.process, "is_alive", lambda: True)
+
+    def healthcheck(timeout: float) -> None:
+        process._loop_responded = True
+
+    monkeypatch.setattr(process, "_healthcheck", healthcheck)
+    monkeypatch.setattr(process, "ping", lambda timeout: True)
+    try:
+        assert process.is_alive()
+    finally:
+        process.parent_conn.close()
+        process.child_conn.close()
+        process.process.close()
 
 
 @new_console_in_windows
@@ -102,6 +257,66 @@ def test_multiprocess_health_check() -> None:
 
         assert process not in supervisor.processes
         assert all(process.is_alive() for process in supervisor.processes)
+    finally:
+        supervisor.terminate_all()
+        supervisor.join_all()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="test spawns real worker processes")
+def test_multiprocess_replaces_only_worker_with_blocked_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    control_file = tmp_path / "blocked-workers"
+    control_file.write_bytes(b"")
+    monkeypatch.setenv("UVICORN_TEST_BLOCK_FILE", str(control_file))
+
+    config = Config(app=blockable_lifespan_app, workers=4, timeout_worker_healthcheck=1)
+    supervisor = Multiprocess(config, sockets=[])
+    try:
+        supervisor.init_processes()
+        deadline = time.monotonic() + 10
+        while not all(process.is_ready(timeout=0.1) for process in supervisor.processes):  # pragma: no cover
+            assert time.monotonic() < deadline, "Timed out waiting for workers to become ready"
+            time.sleep(0.1)
+
+        original_pids = [process.pid for process in supervisor.processes]
+        blocked_pid = original_pids[0]
+        assert blocked_pid is not None
+        control_file.write_text(str(blocked_pid))
+
+        deadline = time.monotonic() + 10
+        while supervisor.processes[0].pid == blocked_pid:  # pragma: no cover
+            assert time.monotonic() < deadline, "Timed out waiting for the stuck worker to be replaced"
+            supervisor.keep_subprocess_alive()
+            time.sleep(0.1)
+
+        assert [process.pid for process in supervisor.processes[1:]] == original_pids[1:]
+        assert all(process.pid is not None for process in supervisor.processes)
+    finally:
+        supervisor.terminate_all()
+        supervisor.join_all()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="test spawns real worker processes")
+def test_multiprocess_does_not_replace_workers_during_slow_import(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = tmp_path / "slow_import_app.py"
+    module.write_text("import time\ntime.sleep(2)\nasync def app(scope, receive, send):\n    pass\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    config = Config(app="slow_import_app:app", workers=2, timeout_worker_healthcheck=1)
+    supervisor = Multiprocess(config, sockets=[])
+    try:
+        supervisor.init_processes()
+        original_pids = [process.pid for process in supervisor.processes]
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            supervisor.keep_subprocess_alive()
+            assert [process.pid for process in supervisor.processes] == original_pids
+            time.sleep(0.1)
     finally:
         supervisor.terminate_all()
         supervisor.join_all()

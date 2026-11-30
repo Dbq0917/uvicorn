@@ -22,6 +22,10 @@ SIGNALS = {
 
 logger = logging.getLogger("uvicorn.error")
 
+LOOP_STARTED = b"loop-started"
+STARTUP_PROBE_TIMEOUT = 0.1
+LOOP_WAIT_TIMEOUT = 0.5
+
 
 class Process:
     def __init__(
@@ -31,18 +35,42 @@ class Process:
     ) -> None:
         self.config = config
         self._server: Server | None = None
+        self._loop_gated = False
+        self._healthcheck_id = 0
+        self._loop_responded = False
+        self._ready = False
 
         self.parent_conn, self.child_conn = Pipe()
         self.process = get_subprocess(config, self.target, sockets)
 
     def _healthcheck(self, timeout: float) -> bool | None:
         """Receives a timeout and returns the worker's startup flag, or None if it does not answer in time."""
+        self._healthcheck_id += 1
+        healthcheck_id = self._healthcheck_id
+        deadline = time.monotonic() + timeout
         try:
-            self.parent_conn.send(b"ping")
-            if self.parent_conn.poll(timeout):
-                started: bool = self.parent_conn.recv()
-                return started
-            return None
+            self.parent_conn.send(healthcheck_id)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self.parent_conn.poll(remaining):
+                    return None
+
+                response = self.parent_conn.recv()
+                if response == LOOP_STARTED:
+                    self._loop_responded = True
+                    continue
+                # A previous healthcheck may have timed out in the parent before its
+                # reply reached us. Ignore replies that do not belong to this request.
+                if isinstance(response, tuple) and response[0] == healthcheck_id:
+                    started: bool = response[1]
+                    self._loop_responded = True
+                    self._ready = self._ready or started
+                    return started
+                # Keep compatibility with a bare boolean pong from older workers.
+                if isinstance(response, bool):
+                    self._loop_responded = True
+                    self._ready = self._ready or response
+                    return response
         except (OSError, EOFError, pickle.UnpicklingError):
             return None
 
@@ -56,12 +84,49 @@ class Process:
 
     def pong(self) -> None:
         """Receives one healthcheck ping and replies with whether the server has finished startup."""
-        self.child_conn.recv()
-        self.child_conn.send(self.server.started)
+        healthcheck_id = self.child_conn.recv()
+        if self._loop_gated:
+            self._reply_from_loop(healthcheck_id)
+        else:
+            self.child_conn.send(self._pong_payload(healthcheck_id))
+
+    def _reply_from_loop(self, healthcheck_id: int | bytes) -> None:
+        deadline = time.monotonic() + LOOP_WAIT_TIMEOUT
+        loop = self.server.loop
+        while loop is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            loop = self.server.loop
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._send_pong, healthcheck_id)
+        except RuntimeError:  # pragma: no cover
+            return
+
+    def _send_pong(self, healthcheck_id: int | bytes) -> None:
+        try:
+            self.child_conn.send(self._pong_payload(healthcheck_id))
+        except (OSError, EOFError):  # pragma: no cover
+            return
+
+    def _pong_payload(self, healthcheck_id: int | bytes) -> bool | tuple[int | bytes, bool]:
+        started = self.server.started
+        if healthcheck_id == b"ping":
+            return started
+        return healthcheck_id, started
+
+    def _notify_loop_started(self) -> None:
+        try:
+            self.child_conn.send(LOOP_STARTED)
+        except (OSError, EOFError):  # pragma: no cover
+            return
 
     def always_pong(self) -> None:
         while True:
-            self.pong()
+            try:
+                self.pong()
+            except (OSError, EOFError, pickle.UnpicklingError):
+                return
 
     def target(self, sockets: list[socket] | None = None) -> None:  # pragma: no cover
         if os.name == "nt":  # pragma: py-not-win32
@@ -73,12 +138,21 @@ class Process:
                 lambda sig, frame: signal.raise_signal(signal.SIGTERM),
             )
 
+        self._loop_gated = True
         threading.Thread(target=self.always_pong, daemon=True).start()
         self.server.run(sockets)
 
     def is_alive(self, timeout: float = 5) -> bool:
         if not self.process.is_alive():
             return False  # pragma: full coverage
+
+        if not self._ready and not self._loop_responded:
+            # The worker may still be importing the application, before its event loop
+            # can run callbacks. Do not treat a slow import as a dead event loop.
+            if self._healthcheck(min(timeout, STARTUP_PROBE_TIMEOUT)) is not None:
+                return True
+            if not self._loop_responded:
+                return self.process.is_alive()
 
         return self.ping(timeout)
 
@@ -126,7 +200,7 @@ class Process:
     @property
     def server(self) -> Server:
         if self._server is None:
-            self._server = Server(config=self.config)
+            self._server = Server(config=self.config, loop_started_callback=self._notify_loop_started)
         return self._server
 
     @property
