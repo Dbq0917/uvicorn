@@ -390,6 +390,113 @@ def test_base_reloader_run(tmp_path: Path):
     assert calls == ["startup", "restart", "shutdown"]
 
 
+class FakeProcess:
+    def __init__(self, name: str, *, ready: bool = True, keeps_draining: bool = False) -> None:
+        self.name = name
+        self.ready = ready
+        self.keeps_draining = keeps_draining
+        self.alive = True
+        self.terminated = False
+        self.killed = False
+        self.joined = False
+        self.events: list[str] = []
+
+    @property
+    def pid(self) -> int | None:
+        return hash(self.name)
+
+    def start(self) -> None:
+        self.events.append(f"start {self.name}")
+
+    def wait_until_ready(self, timeout: float, should_exit: Event | None = None) -> bool:
+        return self.ready
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.events.append(f"terminate {self.name}")
+        if not self.keeps_draining:
+            self.alive = False
+
+    def kill(self) -> None:
+        self.killed = True
+        self.alive = False
+
+    def join(self) -> None:
+        self.joined = True
+        self.events.append(f"join {self.name}")
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+
+class FakeReloader(BaseReload):
+    def __init__(self, *args, processes: list[FakeProcess], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fake_processes = processes
+        self.events: list[str] = []
+
+    def _start_process(self) -> FakeProcess:  # type: ignore[override]
+        process = self.fake_processes.pop(0)
+        process.start()
+        self.events.extend(process.events)
+        process.events.clear()
+        return process
+
+    def should_restart(self) -> list[Path] | None:
+        return None
+
+
+def test_restart_starts_and_checks_replacement_before_stopping_old() -> None:
+    config = Config(app="tests.test_config:asgi_app", reload=True)
+    old_process = FakeProcess("old")
+    new_process = FakeProcess("new")
+    reloader = FakeReloader(config, target=run, sockets=[], processes=[new_process])
+    reloader.process = old_process  # type: ignore[assignment]
+
+    reloader.restart()
+
+    assert reloader.process is new_process
+    assert reloader.events == ["start new"]
+    assert old_process.terminated
+    assert old_process.joined
+    assert reloader._draining == []
+
+
+def test_restart_keeps_old_process_when_replacement_fails() -> None:
+    config = Config(app="tests.test_config:asgi_app", reload=True)
+    old_process = FakeProcess("old")
+    new_process = FakeProcess("new", ready=False)
+    reloader = FakeReloader(config, target=run, sockets=[], processes=[new_process])
+    reloader.process = old_process  # type: ignore[assignment]
+
+    reloader.restart()
+
+    assert reloader.process is old_process
+    assert not old_process.terminated
+    assert new_process.killed
+    assert new_process.joined
+
+
+def test_restart_does_not_wait_for_draining_process() -> None:
+    config = Config(app="tests.test_config:asgi_app", reload=True)
+    old_process = FakeProcess("old", keeps_draining=True)
+    new_process = FakeProcess("new")
+    reloader = FakeReloader(config, target=run, sockets=[], processes=[new_process])
+    reloader.process = old_process  # type: ignore[assignment]
+
+    reloader.restart()
+
+    assert old_process.terminated
+    assert not old_process.joined
+    assert reloader._draining == [old_process]
+
+    old_process.alive = False
+    reloader._reap_draining()
+
+    assert old_process.joined
+    assert reloader._draining == []
+
+
 def test_base_reloader_should_exit(tmp_path: Path):
     config = Config(app="tests.test_config:asgi_app", reload=True)
     reloader = BaseReload(config, target=run, sockets=[])
