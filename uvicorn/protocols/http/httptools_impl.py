@@ -178,9 +178,20 @@ class HttpToolsProtocol(asyncio.Protocol):
             return
         except httptools.HttpParserUpgrade:
             if self._should_upgrade():
-                self.handle_websocket_upgrade()
+                if self._concurrency_limit_exceeded():
+                    # Admission control precedes the upgrade handoff, so an
+                    # excess WebSocket handshake gets 503 before upgrading.
+                    self.logger.warning("Exceeded concurrency limit.")
+                    self.send_service_unavailable_response()
+                else:
+                    self.handle_websocket_upgrade()
             else:
                 self._unsupported_upgrade_warning()
+
+    def _concurrency_limit_exceeded(self) -> bool:
+        return self.limit_concurrency is not None and (
+            len(self.connections) >= self.limit_concurrency or len(self.tasks) >= self.limit_concurrency
+        )
 
     def handle_websocket_upgrade(self) -> None:
         if self.logger.level <= TRACE_LOG_LEVEL:
@@ -213,6 +224,22 @@ class HttpToolsProtocol(asyncio.Protocol):
                 b"connection: close\r\n",
                 b"\r\n",
                 msg.encode("ascii"),
+            ]
+        )
+        self.transport.write(b"".join(content))
+        self.transport.close()
+
+    def send_service_unavailable_response(self) -> None:
+        content = [STATUS_LINE[503]]
+        for name, value in self.server_state.default_headers:
+            content.extend([name, b": ", value, b"\r\n"])  # pragma: full coverage
+        content.extend(
+            [
+                b"content-type: text/plain; charset=utf-8\r\n",
+                b"content-length: 19\r\n",
+                b"connection: close\r\n",
+                b"\r\n",
+                b"Service Unavailable",
             ]
         )
         self.transport.write(b"".join(content))
@@ -266,9 +293,7 @@ class HttpToolsProtocol(asyncio.Protocol):
         self.scope["query_string"] = parsed_url.query or b""
 
         # Handle 503 responses when 'limit_concurrency' is exceeded.
-        if self.limit_concurrency is not None and (
-            len(self.connections) >= self.limit_concurrency or len(self.tasks) >= self.limit_concurrency
-        ):
+        if self._concurrency_limit_exceeded():
             app = service_unavailable
             message = "Exceeded concurrency limit."
             self.logger.warning(message)

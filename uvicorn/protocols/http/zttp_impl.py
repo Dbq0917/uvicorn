@@ -134,6 +134,11 @@ class ZttpProtocol(asyncio.Protocol):
             self._unsupported_upgrade_warning()
         return False
 
+    def _concurrency_limit_exceeded(self) -> bool:
+        return self.limit_concurrency is not None and (
+            len(self.connections) >= self.limit_concurrency or len(self.tasks) >= self.limit_concurrency
+        )
+
     def data_received(self, data: bytes) -> None:
         self._unset_keepalive_if_required()
         try:
@@ -172,17 +177,16 @@ class ZttpProtocol(asyncio.Protocol):
                     "headers": self.headers,
                     "state": self.app_state.copy(),
                 }
-                if self._should_upgrade():
-                    self.handle_websocket_upgrade(event)
-                    return
-
-                # Handle 503 responses when 'limit_concurrency' is exceeded.
-                if self.limit_concurrency is not None and (
-                    len(self.connections) >= self.limit_concurrency or len(self.tasks) >= self.limit_concurrency
-                ):
+                # Admission control runs before the WebSocket upgrade branch,
+                # so upgrade requests share the same quota as plain HTTP and
+                # are rejected with 503 before the handshake starts.
+                if self._concurrency_limit_exceeded():
                     app = service_unavailable
                     message = "Exceeded concurrency limit."
                     self.logger.warning(message)
+                elif self._should_upgrade():
+                    self.handle_websocket_upgrade(event)
+                    return
                 else:
                     app = self.app
 

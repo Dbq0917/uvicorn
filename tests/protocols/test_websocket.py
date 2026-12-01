@@ -1923,3 +1923,120 @@ async def test_server_keepalive_disabled(
             protocol = list(server.server_state.connections)[0]
             assert isinstance(protocol, (_WSProtocol, WebSocketsSansIOProtocol))
             assert protocol.ping_timer is None
+
+
+WEBSOCKET_UPGRADE_REQUEST = b"\r\n".join(
+    [
+        b"GET / HTTP/1.1",
+        b"Host: example.org",
+        b"Connection: upgrade",
+        b"Upgrade: websocket",
+        b"Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==",
+        b"Sec-WebSocket-Version: 13",
+        b"",
+        b"",
+    ]
+)
+
+
+class _AdmissionTransport(MockWriteTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.protocol: Any = None
+
+    def set_protocol(self, protocol: Any) -> None:
+        self.protocol = protocol
+
+
+async def test_websocket_limit_concurrency_rejects_second_handshake(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol
+):
+    """The WebSocket upgrade shares the ``limit_concurrency`` quota.
+
+    With a limit of 1, the first connection (an already established
+    WebSocket) holds the only slot. The second connection's Upgrade request
+    must be answered with 503 before the HTTP protocol hands it to the
+    WebSocket implementation, and each connection must release its slot once
+    when it closes.
+    """
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable) -> None:
+        raise AssertionError("an over-limit upgrade must not reach the ASGI application")
+
+    config = Config(
+        app=app,
+        ws=ws_protocol_cls,
+        http=http_protocol_cls,
+        limit_concurrency=1,
+        lifespan="off",
+    )
+    config.load()
+    server_state = ServerState()
+    loop = asyncio.get_running_loop()
+
+    # First connection: an established WebSocket occupying the single quota slot.
+    first_transport = MockWriteTransport()
+    first_ws = ws_protocol_cls(config=config, server_state=server_state, app_state={}, _loop=loop)
+    first_ws.connection_made(first_transport)  # type: ignore[arg-type]
+    assert server_state.connections == {first_ws}
+
+    # Second connection: a fresh HTTP connection carrying a WebSocket upgrade.
+    second_transport = _AdmissionTransport()
+    second_http = http_protocol_cls(config=config, server_state=server_state, app_state={}, _loop=loop)
+    second_transport.set_protocol(second_http)
+    second_http.connection_made(second_transport)  # type: ignore[arg-type]
+    assert len(server_state.connections) == 2
+
+    second_http.data_received(WEBSOCKET_UPGRADE_REQUEST)
+    # h11/zttp serve the 503 through an ASGI task; yield until it completes.
+    # httptools rejects the upgrade synchronously, so the yields are a no-op.
+    for _ in range(20):
+        if second_transport.buffer:
+            break
+        await asyncio.sleep(0)
+
+    assert second_transport.buffer.startswith(b"HTTP/1.1 503")
+    assert b"Service Unavailable" in second_transport.buffer
+    assert second_transport.closed
+    # No WebSocket handoff happened: the transport still belongs to the HTTP protocol.
+    assert second_transport.protocol is second_http
+    assert second_http in server_state.connections
+
+    # Closing the rejected HTTP connection releases its slot exactly once.
+    second_http.connection_lost(None)
+    assert second_http not in server_state.connections
+    assert first_ws in server_state.connections
+
+    # The established WebSocket releases its own slot when it closes.
+    first_ws.connection_lost(None)
+    assert not server_state.connections
+
+
+async def test_websocket_limit_concurrency_returns_503(
+    ws_protocol_cls: WSProtocol, http_protocol_cls: HTTPProtocol, unused_tcp_port: int
+):
+    """A real WebSocket handshake is refused with 503 when the quota is full."""
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await receive()  # websocket.connect
+        await send({"type": "websocket.accept"})
+        while True:
+            message = await receive()
+            if message["type"] == "websocket.disconnect":
+                break
+
+    config = Config(
+        app=app,
+        ws=ws_protocol_cls,
+        http=http_protocol_cls,
+        limit_concurrency=1,
+        lifespan="off",
+        port=unused_tcp_port,
+    )
+    async with run_server(config):
+        with pytest.raises(websockets.exceptions.InvalidStatus) as exc_info:
+            async with connect(f"ws://127.0.0.1:{unused_tcp_port}"):
+                pass  # pragma: no cover
+
+    assert exc_info.value.response.status_code == 503
+    assert exc_info.value.response.body == b"Service Unavailable"
